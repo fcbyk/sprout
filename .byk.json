@@ -1,0 +1,12 @@
+{
+  "$private": true,
+  "$mode": "silent",
+  "$cwd": ".",
+  "intsall":"byk @@sprout..init --link @",
+  "uninstall":"byk @@sprout..destroy",
+  "sprout": {
+    "$private": false,
+    "$cmd": "python3 sprout.py",
+    "$description": "A general-purpose AI agent"
+  }
+}
