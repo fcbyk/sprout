@@ -1,2 +1,11 @@
-# sprout
-A general-purpose AI agent built from scratch for learning and exploring agent engineering.
+# 🌱 Sprout
+
+**A General-Purpose AI Agent.**
+
+Sprout is an experimental project focused on exploring and implementing AI Agent architectures from the ground up.
+
+The goal is to build a general-purpose, extensible agent while deeply understanding the core concepts and engineering principles behind agent development.
+
+Rather than building a single-purpose AI application, Sprout aims to provide a foundation for exploring agent capabilities, including tool use, memory, planning, and autonomous execution.
+
+**Learn by building. Grow through exploration.**
