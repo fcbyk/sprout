@@ -1,12 +1,17 @@
 {
   "$private": true,
-  "$mode": "silent",
   "$cwd": ".",
-  "intsall":"byk @@sprout..init --link @",
-  "uninstall":"byk @@sprout..destroy",
+  "link":"byk @@sprout..init --link @",
+  "unlink":"byk @@sprout..destroy",
+  "py":{
+    "venv":"python3 -m venv venv",
+    "i":"venv/bin/pip install -e .",
+    "uni":"venv/bin/pip uninstall sprout"
+  },
   "sprout": {
+    "$mode": "silent",
     "$private": false,
-    "$cmd": "python3 sprout.py",
+    "$cmd": "venv/bin/sprout",
     "$description": "A general-purpose AI agent"
   }
 }

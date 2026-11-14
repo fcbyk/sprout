@@ -9,3 +9,21 @@ The goal is to build a general-purpose, extensible agent while deeply understand
 Rather than building a single-purpose AI application, Sprout aims to provide a foundation for exploring agent capabilities, including tool use, memory, planning, and autonomous execution.
 
 **Learn by building. Grow through exploration.**
+
+## Install
+
+```bash
+byk @.py.venv
+byk @.py.i
+byk @.link
+```
+
+## Usage
+
+```bash
+byk sprout          # start chatting
+byk sprout --config # show current config
+byk sprout --set    # interactive configuration
+```
+
+The API key and other settings live in `~/.byk/sprout` for now.
