@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from io import StringIO
+from typing import List, Optional
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -15,20 +17,27 @@ from .tools import ToolResult
 
 STEP_SEPARATOR = "[dim]· · ·[/dim]"
 
+MARKDOWN_THEME = Theme({
+    "markdown.h1": "bold magenta",
+    "markdown.h2": "bold magenta",
+})
+
 
 class MarkdownRenderer:
-    """按块累积 Markdown 再渲染。一个 step 结束后必须调用 finish_step。"""
+    """按块累积 Markdown 再渲染。一个 step 结束后必须调用 finish_step。
 
-    def __init__(self):
+    console 可替换：TUI 传一个绑在 StringIO 上的 Console，就能拿到 ANSI 行而不是
+    直接写终端。status 关掉后完全不创建 spinner —— TUI 有自己的状态栏，两套动画
+    同时抢终端只会互相撕屏。
+    """
+
+    def __init__(self, console: Optional[Console] = None, status: bool = True):
         self.buffer = ""
         self.state = "NORMAL"
         self.status: Status | None = None
         self.block_lines: list[str] = []
-        custom_theme = Theme({
-            "markdown.h1": "bold magenta",
-            "markdown.h2": "bold magenta",
-        })
-        self.console = Console(theme=custom_theme)
+        self.console = console or Console(theme=MARKDOWN_THEME)
+        self.spinner = status
 
     def _stop_status(self):
         if self.status:
@@ -36,6 +45,8 @@ class MarkdownRenderer:
             self.status = None
 
     def start_status(self, text: str = "[bold blue]正在思考...[/bold blue]"):
+        if not self.spinner:
+            return
         self._stop_status()
         self.status = Status(text, spinner="dots")
         self.status.start()
@@ -187,6 +198,30 @@ class MarkdownRenderer:
         self.buffer = ""
         self.block_lines = []
         self.state = "NORMAL"
+
+
+def render_markdown_lines(text: str, width: int) -> List[str]:
+    """把一段 Markdown 渲染成 ANSI 行。
+
+    TUI 拿到的是「已经定好宽度」的成品行 —— 排版决策（代码块、标题、列表）全部
+    交给 rich，TUI 只负责把行贴到屏幕上。宽度取整块正文宽度，不要在 TUI 里二次折行：
+    代码块的缩进和第二遍折行叠在一起会变得没法读。
+    """
+    if not text.strip():
+        return []
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=max(20, int(width)),
+        force_terminal=True,      # 没有真终端也要吐 ANSI
+        color_system="truecolor",
+        legacy_windows=False,
+        theme=MARKDOWN_THEME,
+    )
+    renderer = MarkdownRenderer(console=console, status=False)
+    renderer.feed(text)
+    renderer.finish_step()
+    return buffer.getvalue().splitlines()
 
 
 def _short(text: str, limit: int = 80) -> str:

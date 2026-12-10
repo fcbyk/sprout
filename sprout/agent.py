@@ -126,7 +126,9 @@ def run_turn(
                         call["function"]["arguments"],
                         result,
                     )
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, TurnInterrupted):
+                # Ctrl+C（行模式）和 TUI 的协作式取消走同一条回滚路径：
+                # 只删掉当前步新增的消息，已完成的步骤保留。
                 del messages[step_mark:]
                 raise TurnInterrupted("已中断当前步骤") from None
 

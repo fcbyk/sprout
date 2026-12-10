@@ -134,3 +134,23 @@ def test_interrupt_closes_the_stream():
 
     assert stream.closed is True
     assert messages == [{"role": "user", "content": "hi"}]
+
+
+def test_cooperative_interrupt_from_hooks_also_rolls_back_the_step():
+    """TUI 的取消不是信号，而是 hooks 抛 TurnInterrupted —— 回滚规则必须一致。"""
+    service = FakeService([wants_tool(), answer("第二步")])
+
+    class CancelOnSecondStep(Hooks):
+        def __init__(self):
+            self.messages = 0
+
+        def on_message(self, message):
+            self.messages += 1
+            if self.messages == 3:  # 第二步的 assistant 落地之前喊停
+                raise TurnInterrupted("已中断当前步骤")
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(TurnInterrupted):
+        run_turn(messages, template(), service=service, hooks=CancelOnSecondStep())
+
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool"]

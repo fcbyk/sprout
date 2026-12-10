@@ -4,16 +4,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from prompt_toolkit import prompt
-from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 from rich.console import Console
 from rich.markup import escape
 
 from .agent import DEFAULT_MAX_STEPS, Hooks, TurnInterrupted, run_turn
 from .ai import AIService, AIServiceError, ChatRequest
+# COMMANDS 也一起导入：测试和旧调用点仍然从 cli 取它
+from .commands import COMMANDS, ChatCompleter, help_text
 from .config import (
     CONFIG_PATH,
     DEFAULT_CONFIG,
@@ -26,6 +27,7 @@ from .config import (
     save_config,
 )
 from .render import PlainTurnRenderer, RichTurnRenderer
+from .session import PICKER_LIMIT, one_line, open_session
 from .tools import specs
 from .transcript import (
     AmbiguousSession,
@@ -35,68 +37,14 @@ from .transcript import (
     find_session,
     latest_session,
     list_sessions,
-    load_messages,
     read_header,
 )
 
 RECAP_LIMIT = 4  # 恢复会话时回显几行上文
-RECAP_WIDTH = 96
-PICKER_LIMIT = 10
 
-# 命令的唯一来源：补全菜单和 /help 都从这里生成，少一处手写就少一处漂移
-COMMANDS = (
-    ("resume", "[id]", "列出历史会话并切换，带 id 就直接切"),
-    ("sessions", "", "查看最近的会话"),
-    ("new", "", "开一个新会话"),
-    ("help", "", "显示这段帮助"),
-    ("exit", "", "退出（也可以直接输 exit）"),
-)
-
-
-def _help_text() -> str:
-    lines = ["[bold cyan]命令[/bold cyan]"]
-    for name, argument, blurb in COMMANDS:
-        label = f"/{name}" + (f" {argument}" if argument else "")
-        # label 里含 [id] 这种方括号，不转义会被 rich 当成标签吃掉
-        lines.append(f"  [yellow]{escape(label)}[/yellow]{' ' * max(1, 18 - len(label))}{blurb}")
-    lines.append("  [dim]Ctrl+C 中断当前步骤，已完成的部分保留在会话里[/dim]")
-    return "\n".join(lines)
-
-
-class _ChatCompleter(Completer):
-    """行首补 / 命令；`/resume ` 之后补会话 id，标题放右边当提示。
-
-    会话列表缓存在实例里：complete_while_typing 会在每次按键时回调这里，
-    不能每次都去读一遍 sessions 目录。切换会话后手动 refresh。
-    """
-
-    def __init__(self) -> None:
-        self._sessions: List[SessionInfo] = []
-
-    def refresh(self) -> None:
-        self._sessions = list_sessions(limit=PICKER_LIMIT)
-
-    def get_completions(self, document, complete_event):
-        text = document.text_before_cursor
-        if not text.startswith("/"):
-            return  # 普通对话不弹菜单
-
-        body = text[1:]
-        if " " not in body:
-            for name, _argument, blurb in COMMANDS:
-                if name.startswith(body.lower()):
-                    yield Completion(name, start_position=-len(body), display_meta=blurb)
-            return
-
-        command, _, argument = body.partition(" ")
-        if command.lower() != "resume":
-            return
-
-        key = argument.lower()
-        for info in self._sessions:
-            if key and key not in info.id.lower() and key not in info.title.lower():
-                continue
-            yield Completion(info.id, start_position=-len(argument), display_meta=info.title)
+# 兼容旧名字：补全器和帮助文案已经搬到 commands.py，这里保留别名少改调用点
+_ChatCompleter = ChatCompleter
+_help_text = help_text
 
 
 class _ChatHooks(Hooks):
@@ -122,25 +70,13 @@ class _ChatHooks(Hooks):
         self.transcript.message(message)
 
 
-def _open_session(
-    system_prompt: str, path: Optional[Path] = None
-) -> Tuple[List[dict], Transcript, List[dict]]:
-    """组装一份可用的对话状态。path 为空就是新会话。
-
-    system prompt 一律按当前配置现拼，不从文件里恢复 —— model / rich / stream
-    可能早就改了，旧 prompt 会让这轮的行为跟设置面板对不上。
-    """
-    if path is None:
-        return [{"role": "system", "content": system_prompt}], Transcript(), []
-
-    replayed = load_messages(path)
-    messages = [{"role": "system", "content": system_prompt}, *replayed]
-    return messages, Transcript(path), replayed
+def _open_session(system_prompt: str, path: Optional[Path] = None):
+    """行模式的薄封装；组装逻辑和 TUI 共用 session.open_session。"""
+    return open_session(system_prompt, path)
 
 
-def _one_line(text: str, width: int = RECAP_WIDTH) -> str:
-    flat = " ".join((text or "").split())
-    return flat if len(flat) <= width else flat[: width - 1] + "…"
+def _one_line(text: str, width: int = 96) -> str:
+    return one_line(text, width)
 
 
 def _print_recap(console: Console, messages: List[dict]) -> None:
@@ -243,7 +179,7 @@ def _print_banner(
     console.print(f"[cyan]{sep}[/cyan]")
 
 
-def _chat_loop(session_path: Optional[Path] = None):
+def _plain_chat_loop(session_path: Optional[Path] = None):
     console = Console()
     config = load_config()
     if not config:
@@ -386,6 +322,10 @@ def main():
         "--set", "-S", action="store_true", dest="set_",
         help="interactive configuration setup",
     )
+    parser.add_argument(
+        "--plain", action="store_true",
+        help="force the line-based interface instead of the full-screen TUI",
+    )
     resume_group = parser.add_mutually_exclusive_group()
     resume_group.add_argument(
         "--continue", "-c", action="store_true", dest="continue_",
@@ -440,6 +380,10 @@ def main():
         console.print("[green]✅ 配置已保存，启动聊天...[/green]\n")
 
     session_path: Optional[Path] = None
+    pick = False
+    # 全屏界面需要真终端：管道、CI、以及显式 --plain 都退回行模式
+    want_tui = not args.plain and sys.stdin.isatty() and sys.stdout.isatty()
+
     if args.continue_:
         latest = latest_session()
         if latest is None:
@@ -447,12 +391,25 @@ def main():
         else:
             session_path = latest.path
     elif args.resume:
-        session_path = _choose_session(console)
-        if session_path is None:
-            return
+        if want_tui:
+            pick = True  # 全屏界面里用列表挑，不再另开一套行式提问
+        else:
+            session_path = _choose_session(console)
+            if session_path is None:
+                return
     elif args.session:
         session_path = _choose_session(console, args.session)
         if session_path is None:
             sys.exit(1)
 
-    _chat_loop(session_path)
+    if want_tui:
+        from .tui import run_tui
+
+        try:
+            run_tui(None if pick else session_path, state_config, pick=pick)
+        except Exception as exc:  # 终端不兼容之类：别把 traceback 甩给用户
+            console.print(f"[red]全屏界面启动失败（{exc}），改用行模式。[/red]")
+            _plain_chat_loop(session_path)
+        return
+
+    _plain_chat_loop(session_path)
