@@ -65,8 +65,12 @@ Everything Sprout persists lives in one directory:
 ```
 ~/.byk/sprout/
 ├── config.json      # model, api key, api url, stream/rich switches
+├── history          # input history, shared across runs (up/down to recall)
 └── sessions/        # transcript of every chat, one JSONL per session
 ```
+
+`Tab` on a line starting with `/` completes the command; after `/resume ` it
+suggests past sessions by id, with the opening question as a hint.
 
 Older versions kept the config directly in `~/.byk/sprout` as a file. It is
 migrated into `~/.byk/sprout/config.json` automatically on first run.

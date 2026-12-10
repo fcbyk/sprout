@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from prompt_toolkit import prompt
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.history import FileHistory
 from rich.console import Console
 from rich.markup import escape
 
@@ -15,6 +17,7 @@ from .ai import AIService, AIServiceError, ChatRequest
 from .config import (
     CONFIG_PATH,
     DEFAULT_CONFIG,
+    HISTORY_PATH,
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_RICH,
     TOOL_HINT,
@@ -40,13 +43,60 @@ RECAP_LIMIT = 4  # 恢复会话时回显几行上文
 RECAP_WIDTH = 96
 PICKER_LIMIT = 10
 
-HELP_TEXT = """[bold cyan]命令[/bold cyan]
-  [yellow]/resume[/yellow] [dim]<id>[/dim]  列出历史会话并切换，带 id 就直接切
-  [yellow]/sessions[/yellow]      查看最近的会话
-  [yellow]/new[/yellow]           开一个新会话
-  [yellow]/help[/yellow]          显示这段帮助
-  [yellow]/exit[/yellow]          退出（也可以直接输 exit）
-  [dim]Ctrl+C 中断当前步骤，已完成的部分保留在会话里[/dim]"""
+# 命令的唯一来源：补全菜单和 /help 都从这里生成，少一处手写就少一处漂移
+COMMANDS = (
+    ("resume", "[id]", "列出历史会话并切换，带 id 就直接切"),
+    ("sessions", "", "查看最近的会话"),
+    ("new", "", "开一个新会话"),
+    ("help", "", "显示这段帮助"),
+    ("exit", "", "退出（也可以直接输 exit）"),
+)
+
+
+def _help_text() -> str:
+    lines = ["[bold cyan]命令[/bold cyan]"]
+    for name, argument, blurb in COMMANDS:
+        label = f"/{name}" + (f" {argument}" if argument else "")
+        # label 里含 [id] 这种方括号，不转义会被 rich 当成标签吃掉
+        lines.append(f"  [yellow]{escape(label)}[/yellow]{' ' * max(1, 18 - len(label))}{blurb}")
+    lines.append("  [dim]Ctrl+C 中断当前步骤，已完成的部分保留在会话里[/dim]")
+    return "\n".join(lines)
+
+
+class _ChatCompleter(Completer):
+    """行首补 / 命令；`/resume ` 之后补会话 id，标题放右边当提示。
+
+    会话列表缓存在实例里：complete_while_typing 会在每次按键时回调这里，
+    不能每次都去读一遍 sessions 目录。切换会话后手动 refresh。
+    """
+
+    def __init__(self) -> None:
+        self._sessions: List[SessionInfo] = []
+
+    def refresh(self) -> None:
+        self._sessions = list_sessions(limit=PICKER_LIMIT)
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        if not text.startswith("/"):
+            return  # 普通对话不弹菜单
+
+        body = text[1:]
+        if " " not in body:
+            for name, _argument, blurb in COMMANDS:
+                if name.startswith(body.lower()):
+                    yield Completion(name, start_position=-len(body), display_meta=blurb)
+            return
+
+        command, _, argument = body.partition(" ")
+        if command.lower() != "resume":
+            return
+
+        key = argument.lower()
+        for info in self._sessions:
+            if key and key not in info.id.lower() and key not in info.title.lower():
+                continue
+            yield Completion(info.id, start_position=-len(argument), display_meta=info.title)
 
 
 class _ChatHooks(Hooks):
@@ -221,6 +271,10 @@ def _chat_loop(session_path: Optional[Path] = None):
     messages, transcript, replayed = _open_session(system_prompt, session_path)
     hooks = _ChatHooks(renderer, transcript)
 
+    history = FileHistory(str(HISTORY_PATH))
+    completer = _ChatCompleter()
+    completer.refresh()
+
     _print_banner(console, config, max_steps, transcript, resumed=session_path is not None)
     if session_path is not None:
         _announce_resume(console, session_path, replayed)
@@ -228,7 +282,12 @@ def _chat_loop(session_path: Optional[Path] = None):
 
     while True:
         try:
-            user_input = prompt([("class:prompt", "You: ")]).strip()
+            user_input = prompt(
+                [("class:prompt", "You: ")],
+                history=history,
+                completer=completer,
+                complete_while_typing=True,
+            ).strip()
         except (EOFError, KeyboardInterrupt):
             console.print("\n[cyan]Chat ended.[/cyan]")
             break
@@ -244,7 +303,7 @@ def _chat_loop(session_path: Optional[Path] = None):
                 console.print("[cyan]Chat ended.[/cyan]")
                 break
             if command == "/help":
-                console.print(HELP_TEXT)
+                console.print(_help_text())
                 continue
             if command in ("/sessions", "/ls"):
                 _print_sessions(console, list_sessions(limit=PICKER_LIMIT), current=transcript.path)
@@ -252,6 +311,7 @@ def _chat_loop(session_path: Optional[Path] = None):
             if command == "/new":
                 messages, transcript, _ = _open_session(system_prompt)
                 hooks = _ChatHooks(renderer, transcript)
+                completer.refresh()
                 console.print(
                     f"[cyan]· 新会话已开始[/cyan] [dim]({transcript.path.stem})[/dim]"
                 )
@@ -262,6 +322,7 @@ def _chat_loop(session_path: Optional[Path] = None):
                     continue
                 messages, transcript, replayed = _open_session(system_prompt, target)
                 hooks = _ChatHooks(renderer, transcript)
+                completer.refresh()
                 _announce_resume(console, target, replayed)
                 _print_recap(console, replayed)
                 continue

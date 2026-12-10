@@ -11,6 +11,7 @@ from rich.console import Console
 HOME_DIR = Path.home() / ".byk" / "sprout"
 CONFIG_PATH = HOME_DIR / "config.json"
 SESSIONS_DIR = HOME_DIR / "sessions"
+HISTORY_PATH = HOME_DIR / "history"
 
 
 def ensure_home() -> None:
