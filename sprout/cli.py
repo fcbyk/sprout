@@ -291,6 +291,12 @@ def _chat_loop(session_path: Optional[Path] = None):
         except (EOFError, KeyboardInterrupt):
             console.print("\n[cyan]Chat ended.[/cyan]")
             break
+        except Exception as exc:
+            # 终端本身出问题（prompt_toolkit 拿不到光标位置、终端不兼容等），
+            # 打一整页 traceback 对用户没有价值，说清楚怎么接着用就行
+            console.print(f"\n[red]终端渲染异常，已退出：{exc}[/red]")
+            console.print("[dim]对话已落盘，可用 sprout -c 继续上次会话。[/dim]")
+            break
 
         if not user_input:
             continue
@@ -342,12 +348,16 @@ def _chat_loop(session_path: Optional[Path] = None):
                 max_steps=max_steps,
             )
         except TurnInterrupted:
+            # 先清场再提示：spinner 不停掉，下一个 prompt 会和它抢终端
+            renderer.abort()
             console.print("[yellow]· 已中断当前步骤，已完成的部分保留在会话里[/yellow]")
             continue
         except AIServiceError as e:
+            renderer.abort()
             console.print(f"[red]Error: {e}[/red]")
             messages.pop()
         except Exception as e:
+            renderer.abort()
             console.print(f"[red]Unknown error: {e}[/red]")
             messages.pop()
         else:

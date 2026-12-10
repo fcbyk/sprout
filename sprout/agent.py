@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
-from .ai import AIService, ChatRequest
+from .ai import AIService, ChatRequest, close_quietly
 from .messages import get_content, get_tool_calls, to_wire, tool_message
 from .stream import StreamAccumulator
 from .tools import ToolResult, execute_tool_call, schemas
@@ -60,10 +60,15 @@ def _request(
 
     if request.stream:
         accumulator = StreamAccumulator()
-        for chunk in response:
-            delta = accumulator.feed(chunk)
-            if delta:
-                hooks.on_text(delta)
+        try:
+            for chunk in response:
+                delta = accumulator.feed(chunk)
+                if delta:
+                    hooks.on_text(delta)
+        finally:
+            # Ctrl+C 会从这里跳出去，不主动关就把 HTTP 连接晾在那儿，
+            # 长会话里中断几次就会攒下一堆半开的流
+            close_quietly(response)
         finished = accumulator.finish()
         return to_wire(finished.message), finished.finish_reason
 

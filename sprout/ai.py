@@ -3,7 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Generator, Iterable, List, Union
 
-from openai import APIError, APIConnectionError, AuthenticationError, OpenAI, Timeout
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AuthenticationError,
+    OpenAI,
+)
 
 
 JsonDict = Dict[str, Any]
@@ -20,6 +26,16 @@ class ChatRequest:
     extra_body: Dict[str, Any] | None = None
     tools: List[JsonDict] | None = None
     tool_choice: str | None = None
+
+
+def close_quietly(resource: Any) -> None:
+    """收掉流/响应，失败也不吭声 —— 走到这里通常已经在处理另一个异常了。"""
+    close = getattr(resource, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 class AIServiceError(RuntimeError):
@@ -71,7 +87,7 @@ class AIService:
 
         except AuthenticationError:
             raise AIServiceError.api_key_error()
-        except (APIConnectionError, Timeout):
+        except (APITimeoutError, APIConnectionError):
             raise AIServiceError.network_error()
         except APIError as e:
             raise AIServiceError.backend_error(str(e))
@@ -82,7 +98,7 @@ class AIService:
         try:
             response = client.chat.completions.create(**params)
             return response.model_dump()
-        except (AuthenticationError, APIConnectionError, Timeout, APIError):
+        except (AuthenticationError, APITimeoutError, APIConnectionError, APIError):
             raise
         except Exception as e:
             raise AIServiceError.backend_error(f"响应解析失败: {e}")
@@ -90,15 +106,19 @@ class AIService:
     def _stream_chunks(self, client: OpenAI, params: dict) -> Generator[JsonDict, None, None]:
         # 生成器是惰性求值的，异常在消费时才抛出，此刻已经离开 chat() 的 try 块。
         # 所以这里要就地分类，否则上层只能拿到一个裸的 openai 异常。
+        stream = None
         try:
             stream = client.chat.completions.create(**params)
             for chunk in stream:
                 yield chunk.model_dump()
         except AuthenticationError:
             raise AIServiceError.api_key_error()
-        except (APIConnectionError, Timeout):
+        except (APITimeoutError, APIConnectionError):
             raise AIServiceError.network_error()
         except APIError as e:
             raise AIServiceError.backend_error(str(e))
         except Exception as e:
             raise AIServiceError.backend_error(f"流式读取失败: {e}")
+        finally:
+            # 上层中断或主动 close() 时不会再消费这个流，连接得自己收掉
+            close_quietly(stream)

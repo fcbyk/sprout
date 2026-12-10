@@ -174,6 +174,19 @@ class MarkdownRenderer:
         self._flush_block()
         self._stop_status()
 
+    def abort(self) -> None:
+        """中断或出错时清场：停掉 spinner，丢掉没渲染完的半截 markdown。
+
+        不能图省事复用 finish_step —— 它会把半句话当完整段落排出来。更要紧的是
+        必须停掉 Live：spinner 的刷新线程会一直往 stdout 写转义序列，而 prompt_toolkit
+        同时在画输入行，两条写流抢同一块终端，下一个 prompt 直接崩。
+        buffer / block_lines 是实例状态，不清干净的话，下一轮的正文会接着这半句往下粘。
+        """
+        self._stop_status()
+        self.buffer = ""
+        self.block_lines = []
+        self.state = "NORMAL"
+
 
 def _short(text: str, limit: int = 80) -> str:
     text = " ".join((text or "").split())
@@ -204,6 +217,9 @@ class RichTurnRenderer(Hooks):
             f"[dim]→[/dim] {escape(result.summary)}"
         )
 
+    def abort(self) -> None:
+        self.md.abort()
+
 
 class PlainTurnRenderer(Hooks):
     def __init__(self):
@@ -230,3 +246,7 @@ class PlainTurnRenderer(Hooks):
         self._close()
         status = "ok " if result.ok else "err"
         print(f"  [{status}] {name}({_short(arguments)}) -> {result.summary}", flush=True)
+
+    def abort(self) -> None:
+        # 半截输出没有换行，不补一个的话下一个 "You: " 会接在同一行末尾
+        self._close()

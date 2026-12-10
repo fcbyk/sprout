@@ -100,3 +100,37 @@ def test_interrupt_rolls_back_only_current_step():
         run_turn(messages, template(), service=service, hooks=InterruptOnSecondStep())
     # 第一步的 assistant + tool 保留，第二步什么都没留下
     assert [message["role"] for message in messages] == ["user", "assistant", "tool"]
+
+
+def test_interrupt_closes_the_stream():
+    """Ctrl+C 从流中间跳出时，HTTP 连接必须被关掉，不能晾在那儿。"""
+
+    class ClosingStream:
+        def __init__(self):
+            self.closed = False
+            self.sent = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.sent:
+                self.sent = True
+                return {"choices": [{"delta": {"content": "部分回答"}, "finish_reason": None}]}
+            raise KeyboardInterrupt
+
+        def close(self):
+            self.closed = True
+
+    stream = ClosingStream()
+
+    class Service:
+        def chat(self, req):
+            return stream
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(TurnInterrupted):
+        run_turn(messages, template(True), service=Service())
+
+    assert stream.closed is True
+    assert messages == [{"role": "user", "content": "hi"}]
