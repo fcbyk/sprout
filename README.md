@@ -13,9 +13,9 @@ Rather than building a single-purpose AI application, Sprout aims to provide a f
 ## Install
 
 ```bash
-byk @.py.venv
-byk @.py.i
-byk @.link
+byk --scope work@ venv
+byk --scope work@ install
+byk --scope work@ link
 ```
 
 ## Usage
