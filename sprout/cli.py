@@ -3,9 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
 
 from prompt_toolkit import prompt
 from rich.console import Console
+from rich.markup import escape
 
 from .agent import DEFAULT_MAX_STEPS, Hooks, TurnInterrupted, run_turn
 from .ai import AIService, AIServiceError, ChatRequest
@@ -21,7 +24,29 @@ from .config import (
 )
 from .render import PlainTurnRenderer, RichTurnRenderer
 from .tools import specs
-from .transcript import Transcript
+from .transcript import (
+    AmbiguousSession,
+    SessionInfo,
+    SessionNotFound,
+    Transcript,
+    find_session,
+    latest_session,
+    list_sessions,
+    load_messages,
+    read_header,
+)
+
+RECAP_LIMIT = 4  # 恢复会话时回显几行上文
+RECAP_WIDTH = 96
+PICKER_LIMIT = 10
+
+HELP_TEXT = """[bold cyan]命令[/bold cyan]
+  [yellow]/resume[/yellow] [dim]<id>[/dim]  列出历史会话并切换，带 id 就直接切
+  [yellow]/sessions[/yellow]      查看最近的会话
+  [yellow]/new[/yellow]           开一个新会话
+  [yellow]/help[/yellow]          显示这段帮助
+  [yellow]/exit[/yellow]          退出（也可以直接输 exit）
+  [dim]Ctrl+C 中断当前步骤，已完成的部分保留在会话里[/dim]"""
 
 
 class _ChatHooks(Hooks):
@@ -47,7 +72,128 @@ class _ChatHooks(Hooks):
         self.transcript.message(message)
 
 
-def _chat_loop():
+def _open_session(
+    system_prompt: str, path: Optional[Path] = None
+) -> Tuple[List[dict], Transcript, List[dict]]:
+    """组装一份可用的对话状态。path 为空就是新会话。
+
+    system prompt 一律按当前配置现拼，不从文件里恢复 —— model / rich / stream
+    可能早就改了，旧 prompt 会让这轮的行为跟设置面板对不上。
+    """
+    if path is None:
+        return [{"role": "system", "content": system_prompt}], Transcript(), []
+
+    replayed = load_messages(path)
+    messages = [{"role": "system", "content": system_prompt}, *replayed]
+    return messages, Transcript(path), replayed
+
+
+def _one_line(text: str, width: int = RECAP_WIDTH) -> str:
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= width else flat[: width - 1] + "…"
+
+
+def _print_recap(console: Console, messages: List[dict]) -> None:
+    spoken = [
+        m
+        for m in messages
+        if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
+    ]
+    if not spoken:
+        return
+    console.print("[dim]── 上文 ──────────────────────────────[/dim]")
+    for message in spoken[-RECAP_LIMIT:]:
+        if message["role"] == "user":
+            console.print(f"[bold cyan]You[/bold cyan] {escape(_one_line(message['content']))}")
+        else:
+            console.print(f"[dim]AI[/dim] {escape(_one_line(message['content']))}")
+    console.print("[dim]──────────────────────────────────────[/dim]")
+
+
+def _print_sessions(
+    console: Console, sessions: List[SessionInfo], current: Optional[Path] = None
+) -> None:
+    if not sessions:
+        console.print("[dim]还没有可恢复的会话。[/dim]")
+        return
+    console.print("[dim]  #  时间          轮次  摘要[/dim]")
+    for index, info in enumerate(sessions, start=1):
+        mark = "[green]→[/green]" if current and info.path == current else " "
+        console.print(
+            f" {mark}[yellow]{index:>2}[/yellow]  [cyan]{info.when}[/cyan]  "
+            f"[dim]{info.turns:>2} 轮[/dim]  {escape(info.title)}"
+        )
+
+
+def _choose_session(console: Console, ref: Optional[str] = None) -> Optional[Path]:
+    """有 ref 就按 id 找，没有就列出来让用户挑。取消返回 None。"""
+    if ref:
+        try:
+            return find_session(ref)
+        except SessionNotFound:
+            console.print(f"[red]找不到会话 {escape(ref)}[/red]")
+            return None
+        except AmbiguousSession as exc:
+            console.print(f"[red]{escape(ref)} 匹配到多个会话，请写得更长一点：[/red]")
+            for path in exc.matches:
+                console.print(f"  [dim]{path.stem}[/dim]")
+            return None
+
+    sessions = list_sessions(limit=PICKER_LIMIT)
+    if not sessions:
+        console.print("[dim]还没有可恢复的会话。[/dim]")
+        return None
+
+    _print_sessions(console, sessions)
+    try:
+        answer = prompt([("class:prompt", "选择编号（回车取消）: ")]).strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not answer:
+        return None
+    if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
+        console.print("[yellow]无效编号。[/yellow]")
+        return None
+    return sessions[int(answer) - 1].path
+
+
+def _announce_resume(console: Console, path: Path, replayed: List[dict]) -> None:
+    console.print(
+        f"[cyan]已恢复[/cyan] [yellow]{path.stem}[/yellow] "
+        f"[dim]({len(replayed)} 条消息)[/dim]"
+    )
+    header = read_header(path)
+    recorded_cwd = header.get("cwd")
+    if recorded_cwd and recorded_cwd != str(Path.cwd()):
+        console.print(
+            f"[yellow]· 这个会话记录于 {recorded_cwd}，当前目录是 {Path.cwd()}。"
+            f"工具会按当前目录执行。[/yellow]"
+        )
+
+
+def _print_banner(
+    console: Console, config: dict, max_steps: int, transcript: Transcript, resumed: bool
+) -> None:
+    tool_names = ", ".join(spec.name for spec in specs()) or "无"
+    rich_label = "[green]ON[/green]" if config.get("rich") else "[dim]OFF[/dim]"
+    stream_label = "[green]ON[/green]" if config.get("stream") else "[dim]OFF[/dim]"
+    sep = "─" * 50
+
+    console.print(f"[cyan]{sep}[/cyan]")
+    console.print(
+        f"[cyan]Model:[/cyan] [yellow]{config['model']}[/yellow]  "
+        f"[cyan]Rich:[/cyan] {rich_label}  "
+        f"[cyan]Stream:[/cyan] {stream_label}  "
+        f"[cyan]MaxSteps:[/cyan] [yellow]{max_steps}[/yellow]"
+    )
+    console.print(f"[cyan]Tools:[/cyan] [yellow]{tool_names}[/yellow]")
+    console.print("[dim]输入 exit 退出 | /help 查看命令 | Ctrl+C 中断当前步骤[/dim]")
+    if not resumed:
+        console.print(f"[dim]会话记录: {transcript.path}[/dim]")
+    console.print(f"[cyan]{sep}[/cyan]")
+
+
+def _chat_loop(session_path: Optional[Path] = None):
     console = Console()
     config = load_config()
     if not config:
@@ -60,7 +206,6 @@ def _chat_loop():
     stream_on = bool(config.get("stream"))
 
     system_prompt = (SYSTEM_PROMPT_RICH if rich_on else SYSTEM_PROMPT) + TOOL_HINT
-    messages: list[dict] = [{"role": "system", "content": system_prompt}]
 
     template = ChatRequest(
         messages=[],
@@ -73,25 +218,13 @@ def _chat_loop():
     max_steps = int(config.get("max_steps") or DEFAULT_MAX_STEPS)
 
     renderer = RichTurnRenderer() if rich_on else PlainTurnRenderer()
-    transcript = Transcript()
+    messages, transcript, replayed = _open_session(system_prompt, session_path)
     hooks = _ChatHooks(renderer, transcript)
 
-    tool_names = ", ".join(spec.name for spec in specs()) or "无"
-    rich_label = "[green]ON[/green]" if rich_on else "[dim]OFF[/dim]"
-    stream_label = "[green]ON[/green]" if stream_on else "[dim]OFF[/dim]"
-
-    sep = "─" * 50
-    console.print(f"[cyan]{sep}[/cyan]")
-    console.print(
-        f"[cyan]Model:[/cyan] [yellow]{config['model']}[/yellow]  "
-        f"[cyan]Rich:[/cyan] {rich_label}  "
-        f"[cyan]Stream:[/cyan] {stream_label}  "
-        f"[cyan]MaxSteps:[/cyan] [yellow]{max_steps}[/yellow]"
-    )
-    console.print(f"[cyan]Tools:[/cyan] [yellow]{tool_names}[/yellow]")
-    console.print("[dim]输入 exit 退出 | Ctrl+C 中断当前步骤[/dim]")
-    console.print(f"[dim]会话记录: {transcript.path}[/dim]")
-    console.print(f"[cyan]{sep}[/cyan]")
+    _print_banner(console, config, max_steps, transcript, resumed=session_path is not None)
+    if session_path is not None:
+        _announce_resume(console, session_path, replayed)
+        _print_recap(console, replayed)
 
     while True:
         try:
@@ -100,9 +233,40 @@ def _chat_loop():
             console.print("\n[cyan]Chat ended.[/cyan]")
             break
 
-        if user_input.lower() == "exit":
-            break
         if not user_input:
+            continue
+
+        if user_input.startswith("/") or user_input.lower() in ("exit", "quit"):
+            command, _, argument = user_input.partition(" ")
+            command = command.lower()
+
+            if command in ("/exit", "/quit", "/q", "exit", "quit"):
+                console.print("[cyan]Chat ended.[/cyan]")
+                break
+            if command == "/help":
+                console.print(HELP_TEXT)
+                continue
+            if command in ("/sessions", "/ls"):
+                _print_sessions(console, list_sessions(limit=PICKER_LIMIT), current=transcript.path)
+                continue
+            if command == "/new":
+                messages, transcript, _ = _open_session(system_prompt)
+                hooks = _ChatHooks(renderer, transcript)
+                console.print(
+                    f"[cyan]· 新会话已开始[/cyan] [dim]({transcript.path.stem})[/dim]"
+                )
+                continue
+            if command == "/resume":
+                target = _choose_session(console, argument.strip() or None)
+                if target is None:
+                    continue
+                messages, transcript, replayed = _open_session(system_prompt, target)
+                hooks = _ChatHooks(renderer, transcript)
+                _announce_resume(console, target, replayed)
+                _print_recap(console, replayed)
+                continue
+
+            console.print(f"[yellow]未知命令 {escape(command)}，输入 /help 查看[/yellow]")
             continue
 
         messages.append({"role": "user", "content": user_input})
@@ -141,12 +305,25 @@ def main():
         description="AI chat in terminal with OpenAI-compatible API",
     )
     parser.add_argument(
-        "--config", "-c", action="store_true",
+        "--config", action="store_true",
         help="show config and exit",
     )
     parser.add_argument(
         "--set", "-S", action="store_true", dest="set_",
         help="interactive configuration setup",
+    )
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument(
+        "--continue", "-c", action="store_true", dest="continue_",
+        help="continue the most recent session",
+    )
+    resume_group.add_argument(
+        "--resume", "-r", action="store_true",
+        help="pick a past session from a list",
+    )
+    resume_group.add_argument(
+        "--session", metavar="ID",
+        help="resume a specific session by id (prefix is enough)",
     )
     args = parser.parse_args()
 
@@ -188,4 +365,20 @@ def main():
 
         console.print("[green]✅ 配置已保存，启动聊天...[/green]\n")
 
-    _chat_loop()
+    session_path: Optional[Path] = None
+    if args.continue_:
+        latest = latest_session()
+        if latest is None:
+            console.print("[yellow]没有可恢复的会话，开一个新的。[/yellow]")
+        else:
+            session_path = latest.path
+    elif args.resume:
+        session_path = _choose_session(console)
+        if session_path is None:
+            return
+    elif args.session:
+        session_path = _choose_session(console, args.session)
+        if session_path is None:
+            sys.exit(1)
+
+    _chat_loop(session_path)

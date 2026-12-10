@@ -21,10 +21,42 @@ byk --scope work@ link
 ## Usage
 
 ```bash
-byk sprout          # start chatting
-byk sprout --config # show current config
-byk sprout --set    # interactive configuration
+byk sprout            # start a new chat
+byk sprout -c         # continue the most recent session
+byk sprout -r         # pick a past session from a list
+byk sprout --session 144147   # resume by id (any unique suffix works)
+byk sprout --config   # show current config
+byk sprout --set      # interactive configuration
 ```
+
+## Sessions
+
+Every message that gets fed back to the model is appended to a JSONL file, so a
+session can be replayed instead of re-sent. Resuming loads that file and hands
+the messages to the same loop — the model can't tell the difference.
+
+Inside a chat, the same thing is available without restarting:
+
+```
+/resume [id]   list past sessions and switch, or jump straight to an id
+/sessions      show the recent ones
+/new           start a fresh session
+/exit          quit
+```
+
+Two details that matter:
+
+- **The system prompt is rebuilt, not replayed.** If you switched model or
+  toggled `rich` between runs, the resumed turn uses the current settings.
+- **Replay is sanitized.** The turn rollback in `agent.py` only rewinds memory —
+  the transcript already has the assistant message on disk. So an interrupted
+  session can end with `tool_calls` that never got answered, which OpenAI-
+  compatible endpoints reject outright. `transcript.sanitize()` drops any
+  incomplete tool-call cluster on load.
+
+A session file is created on its first message, so quitting immediately leaves
+nothing behind, and sessions with a question but no answer are hidden from the
+list.
 
 ## Home directory
 
