@@ -43,10 +43,10 @@ cli.py ───────────► agent.run_turn ───────
 |---|---|
 | `sprout/cli.py` | 命令行入口、聊天主循环、会话选择、命令补全 |
 | `sprout/agent.py` | 一轮对话的循环：终止条件、步数上限、回滚、中断 |
-| `sprout/ai.py` | OpenAI 兼容客户端封装，统一错误分类与流的关闭 |
+| `sprout/ai.py` | OpenAI 兼容客户端封装：连接复用、瞬时错误重试、错误分类与流的关闭 |
 | `sprout/messages.py` | 消息契约：只保留协议字段，规范化 `tool_calls` |
 | `sprout/stream.py` | 把流式 chunk 归一成一条完整 assistant 消息 |
-| `sprout/transcript.py` | JSONL 会话记录、清洗、恢复与会话检索 |
+| `sprout/transcript.py` | JSONL 会话记录、流式读取、清洗、恢复与会话检索 |
 | `sprout/render.py` | 循环事件到终端输出，富文本与纯文本两套实现 |
 | `sprout/config.py` | 配置读写、默认值、system prompt 与工具提示 |
 | `sprout/tools/registry.py` | 工具注册表、参数校验、错误转文本 |

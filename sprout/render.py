@@ -91,7 +91,8 @@ class MarkdownRenderer:
         elif self.state in ("TABLE", "LIST", "NORMAL"):
             remaining_lines: list[str] = []
             for line in self.block_lines:
-                if line.strip().startswith("#") and self.state != "CODE":
+                # 走到这个分支就不会是 CODE 状态了，标题行按块切出来单独上色
+                if line.strip().startswith("#"):
                     if remaining_lines:
                         self.console.print(Markdown("\n".join(remaining_lines)))
                         remaining_lines = []

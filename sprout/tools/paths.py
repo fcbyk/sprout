@@ -24,6 +24,10 @@ IGNORED_DIRS = frozenset(
 
 SNIFF_BYTES = 8192
 
+# 控制字符（0-8、14-31）。用 translate 一次删干净再比长度，是 C 里的一趟扫描；
+# 原先逐字节跑 Python 循环，grep 对 5000 个文件就是 4000 万次迭代。
+_CONTROL_BYTES = bytes(b for b in range(256) if b < 9 or 13 < b < 32)
+
 
 def resolve(path: Optional[str]) -> Path:
     return Path(path or ".").expanduser()
@@ -45,7 +49,7 @@ def looks_binary(data: bytes) -> bool:
     sample = data[:SNIFF_BYTES]
     if b"\x00" in sample:
         return True
-    control = sum(1 for byte in sample if byte < 9 or 13 < byte < 32)
+    control = len(sample) - len(sample.translate(None, _CONTROL_BYTES))
     return control > len(sample) * 0.15
 
 

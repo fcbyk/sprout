@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .config import SESSIONS_DIR
+from .messages import WIRE_FIELDS
 
 JsonDict = Dict[str, Any]
 
-# 只落盘协议认识的字段，供应商塞进来的 annotations / refusal 之类的透传会让别的端点 400。
-WIRE_FIELDS = ("role", "content", "tool_calls", "tool_call_id", "name")
+# WIRE_FIELDS 直接复用 messages 那份：落盘和回填必须是同一套字段白名单，
+# 各写一份迟早会漂移成「磁盘上读得出、发给服务端却被拒」。
 
 TITLE_LIMIT = 48
 
@@ -76,20 +77,26 @@ class Transcript:
 
 
 def _records(path: Path) -> Iterable[JsonDict]:
+    """逐行读会话文件。
+
+    不能用 read_text() 一次性读进来：会话写长之后单文件可以到几 MB，
+    而 `sprout -r` 要扫过 sessions 目录里的每一个文件，全量读一遍内存会被顶满。
+    """
     try:
-        text = path.read_text(encoding="utf-8")
+        handle = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
         return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue  # 写到一半断电的行，跳过就好
-        if isinstance(record, dict):
-            yield record
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # 写到一半断电的行，跳过就好
+            if isinstance(record, dict):
+                yield record
 
 
 def sanitize(messages: List[JsonDict]) -> List[JsonDict]:
@@ -184,27 +191,44 @@ class SessionInfo:
 
 
 def describe(path: Path) -> Optional[SessionInfo]:
-    """把一个会话文件读成列表条目。没聊成的会话返回 None。"""
-    records = list(_records(path))
-    if not records:
-        return None
+    """把一个会话文件读成列表条目。没聊成的会话返回 None。
 
-    header = records[0] if records[0].get("type") == "session" else {}
-    messages = [record for record in records if record.get("type") == "message"]
-    users = [m for m in messages if m.get("role") == "user"]
-    assistants = [m for m in messages if m.get("role") == "assistant"]
+    单遍扫描：只在遍历过程中累计要展示的字段，不把整份记录摊成几个列表 ——
+    原先是 list() 之后再筛三遍，长会话的峰值内存是文件大小的好几倍。
+    """
+    header: JsonDict = {}
+    title: Optional[str] = None
+    user_turns = 0
+    messages = 0
+    answered = False
+
+    for index, record in enumerate(_records(path)):
+        if index == 0 and record.get("type") == "session":
+            header = record
+            continue
+        if record.get("type") != "message":
+            continue
+
+        messages += 1
+        role = record.get("role")
+        if role == "user":
+            user_turns += 1
+            if title is None:
+                title = _title(record.get("content"))
+        elif role == "assistant":
+            answered = True
 
     # 只有提问没有回答（报错、或者刚打一行就退出）的会话没有恢复价值
-    if not users or not assistants:
+    if not user_turns or not answered:
         return None
 
     return SessionInfo(
         path=path,
         id=str(header.get("id") or path.stem),
         started_at=str(header.get("started_at") or _stamp_from_name(path)),
-        title=_title(users[0].get("content")),
-        turns=len(users),
-        messages=len(messages),
+        title=title or "(无标题)",
+        turns=user_turns,
+        messages=messages,
         cwd=header.get("cwd"),
     )
 

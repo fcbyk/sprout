@@ -155,6 +155,21 @@ def test_load_messages_survives_a_truncated_line(sessions):
     assert tr.load_messages(path) == [{"role": "user", "content": "hi"}]
 
 
+def test_load_messages_survives_a_torn_multibyte_tail(sessions):
+    """断电时最后一行可能停在半个汉字上 —— 严格按 utf-8 解码会直接抛
+    UnicodeDecodeError（它不是 OSError，原来的 except 接不住）。"""
+    path = sessions / "20261210-100000.jsonl"
+    good = (
+        json.dumps(header("20261210-100000"), ensure_ascii=False) + "\n"
+        + json.dumps(user("你好"), ensure_ascii=False) + "\n"
+        + json.dumps(assistant("在的"), ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    torn = '{"type":"message","role":"assistant","content":"收'.encode("utf-8")
+    path.write_bytes(good + torn[:-2])  # 砍掉最后两字节，留下一个不完整的三字节字符
+
+    assert [m["role"] for m in tr.load_messages(path)] == ["user", "assistant"]
+
+
 # --- 索引 -----------------------------------------------------------------
 
 
@@ -179,6 +194,26 @@ def test_latest_session_prefers_the_newest(sessions):
     dump(sessions / "20261210-120000.jsonl", header("20261210-120000", "2026-12-10T12:00:00"), user("新"), assistant("a"))
 
     assert tr.latest_session().id == "20261210-120000"
+
+
+def test_describe_counts_tool_messages_and_keeps_the_first_user_title(sessions):
+    """单遍扫描要跟原来的三趟筛选数出一样的东西：tool 消息也算一条消息。"""
+    path = sessions / "20261210-100000.jsonl"
+    dump(
+        path,
+        header("20261210-100000"),
+        user("第一句"),
+        wants("a"),
+        tool("a"),
+        assistant("好了"),
+        user("第二句"),
+        assistant("好"),
+    )
+
+    info = tr.describe(path)
+    assert info.turns == 2
+    assert info.messages == 6
+    assert info.title == "第一句"
 
 
 def test_find_session_accepts_a_suffix(sessions):

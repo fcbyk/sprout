@@ -369,6 +369,9 @@ def _chat_loop(session_path: Optional[Path] = None):
             elif result.stop_reason == "empty":
                 console.print("[yellow]· 模型没有返回任何内容[/yellow]")
 
+    # 客户端是复用的，退出时显式收掉，别让连接池等到 GC 才关
+    service.close()
+
 
 def main():
     parser = argparse.ArgumentParser(
