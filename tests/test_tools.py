@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from sprout.tools import execute_tool_call, schemas
+from sprout.tools import MAX_OBSERVATION_CHARS, execute_tool_call, schemas
 from tests.conftest import tool_call
 
 
 def test_schema_exposes_registered_tools():
     names = [schema["function"]["name"] for schema in schemas()]
-    assert "list_files" in names
+    assert {"list_files", "read_file", "grep"} <= set(names)
 
 
 def test_list_files_outputs_names(tmpdir):
@@ -53,9 +53,9 @@ def test_executor_exception_becomes_observation():
 
 
 def test_long_output_is_truncated(tmpdir):
-    # 200 项（list_files 上限内）但每项名字很长，总量超过 registry 的 8k 截断线
+    # list_files 自己最多 200 项，所以靠超长文件名把总量顶过 registry 的兜底线
     for index in range(200):
-        (tmpdir / (f"{'x' * 100}-{index:04d}.txt")).write_text("")
+        (tmpdir / (f"{'x' * 160}-{index:04d}.txt")).write_text("")
     result = execute_tool_call(tool_call("list_files", f'{{"path": "{tmpdir}"}}'))
     assert "已截断" in result.observation
-    assert len(result.observation) < 8200
+    assert len(result.observation) < MAX_OBSERVATION_CHARS + 100

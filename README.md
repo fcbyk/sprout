@@ -94,20 +94,44 @@ The pieces:
 | `agent.py` | the loop: termination, `max_steps`, rollback, interrupt |
 | `stream.py` | normalizes streaming chunks into one assistant message (aggregates `tool_calls` by `index`) |
 | `messages.py` | message contract: `role` / `content` / `tool_calls` / `tool_call_id` |
-| `tools/` | registry: name → schema + executor, argument validation, errors as text |
+| `tools/` | registry: name → schema + executor, validation, errors as text；`paths.py` 是 read / grep 共享的文件判断 |
 | `render.py` | turns loop events into terminal output (rich and plain) |
 
-Currently registered tools: `list_files`. Read-only, no sandbox — the executor
-only ever returns a string, and every failure path is fed back to the model as
-`Error: ...` so it can correct itself instead of guessing.
+Registered tools, all read-only:
 
-Tool calls render on their own line, visually separate from prose:
+| Tool | Reads | Notes |
+|---|---|---|
+| `list_files` | a directory | 最多 200 项，目录带 `/` |
+| `read_file` | a slice of a file | 带行号，`offset` / `limit` 分页 |
+| `grep` | file contents | 正则，遵守 `.gitignore`，跳过二进制与隐藏目录 |
+
+No sandbox, and none of them can write: the executor only ever returns a string,
+and every failure path is fed back to the model as `Error: ...` so it can correct
+itself instead of guessing.
+
+### 为什么读文件要自己分页
+
+`read_file` 自己算预算，不依赖 registry 的兜底截断。兜底截断只会把最后一行
+砍成半句 —— 模型既看不出少了什么，也不知道该怎么补。所以工具必须主动报出
+「还有 N 行，用 offset=X 继续」，把分页变成一个它自己能走完的循环。
+
+三个共享判断收在 `tools/paths.py`：二进制识别（NUL 字节 + 控制字符占比）、
+解码（utf-8 → gb18030 → 有损）、`.gitignore` 解析。读和搜用同一套口径，否则
+会出现「读得出来但搜不到」这种自相矛盾的行为。
+
+读 / 搜 / 列的输出各自限在 20k 字符内，registry 还留了 24k 的兜底 —— 那只是
+防止新工具忘了限量，不该是正常路径。`grep` 的命中行用 cwd 相对路径输出，
+因为模型下一步要拿这个路径去 `read_file`。
+
+Tool calls render on their own line, visually separate from prose. Two or more
+tools per question is the normal shape:
 
 ```
-You: sprout 包里有什么？
-▸ list_files({"path": "sprout"}) → sprout (12 项)
+You: run_turn 在哪定义？
+▸ grep({"pattern": "def run_turn", "path": "sprout"}) → 1 处命中 / 1 个文件
+▸ read_file({"path": "sprout/agent.py", "offset": 78, "limit": 40}) → 40 行
 · · ·
-sprout/ 下有 agent.py、ai.py、stream.py 等 10 个源文件...
+它在 sprout/agent.py:78，是整个循环的入口...
 ```
 
 ## Tests

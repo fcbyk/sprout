@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 JsonDict = Dict[str, Any]
 
-MAX_OBSERVATION_CHARS = 8000
+MAX_OBSERVATION_CHARS = 24_000
 SUMMARY_CHARS = 60
 
 _TYPE_MAP: Dict[str, tuple] = {
@@ -136,8 +136,10 @@ def execute_tool_call(call: JsonDict) -> ToolResult:
 
     text = output if isinstance(output, str) else str(output)
     if len(text) > MAX_OBSERVATION_CHARS:
+        # 这只是兜底：会分页的工具（read_file / grep）本该自己控制在预算内，
+        # 走到这里说明某个工具忘了限量，截断至少能保住 wire 请求不超长。
         text = (
             text[:MAX_OBSERVATION_CHARS]
-            + f"\n... (已截断，原长 {len(text)} 字符)"
+            + f"\n... (已截断，原长 {len(text)} 字符，请缩小范围或分页读取)"
         )
     return ToolResult(text, True, _summarize(text))
