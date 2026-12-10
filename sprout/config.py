@@ -51,6 +51,16 @@ DEFAULT_CONFIG = {
     "rich": True,
     "extra_body": None,
     "max_steps": 8,
+    # 写工具（write_file/edit_file/delete_file）与命令工具（run_command）的权限：
+    # write / command 可取值 allow（放行）/ deny（拒绝）/ ask（询问，默认）。
+    # allow_paths 是写操作允许的额外目录；allow_commands / deny_commands 是命令前缀名单。
+    "permissions": {
+        "write": "ask",
+        "command": "ask",
+        "allow_paths": [],
+        "allow_commands": [],
+        "deny_commands": [],
+    },
 }
 
 SYSTEM_PROMPT = (
@@ -65,10 +75,12 @@ SYSTEM_PROMPT_RICH = (
 )
 
 TOOL_HINT = (
-    " 你可以调用工具读取本地文件系统：list_files 看目录，grep 按正则搜索内容，"
-    "read_file 读文件片段。涉及代码或文件内容的事实时，先调用工具再回答，"
-    "不要猜测路径，也不要凭记忆复述文件内容。找东西的顺序是「先 grep 定位行号，"
-    "再 read_file 读那一段」；长文件按返回提示的 offset 分页读，不要试图一次读完。"
+    " 你可以调用工具操作本地文件系统：list_files 看目录，grep 按正则搜索内容，"
+    "read_file 读文件片段；write_file 写新文件、edit_file 替换唯一一段文本、"
+    "delete_file 删文件；run_command 在 shell 里执行命令（跑测试、装依赖、查 git 等）。"
+    "涉及代码或文件内容的事实时，先调用工具再回答，不要猜测路径，也不要凭记忆复述文件内容。"
+    "找东西的顺序是「先 grep 定位行号，再 read_file 读那一段」；长文件按返回提示的 offset"
+    "分页读，不要试图一次读完。写和命令工具可能被拒绝，收到拒绝后改用别的办法或向用户说明。"
     "拿到工具结果后用中文给出简洁结论。"
 )
 

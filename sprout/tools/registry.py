@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
+from ..permissions import READ, PermissionManager
+
 JsonDict = Dict[str, Any]
 
 MAX_OBSERVATION_CHARS = 24_000
@@ -38,6 +40,8 @@ class ToolSpec:
     description: str
     parameters: JsonDict
     executor: Callable[[JsonDict], str]
+    # 权限类别：read（只读，永远放行）/ write（路径沙箱 + 询问）/ command（名单 + 询问）
+    permission: str = READ
 
     def schema(self) -> JsonDict:
         return {
@@ -103,11 +107,24 @@ def _summarize(text: str) -> str:
     return first or "(无输出)"
 
 
-def execute_tool_call(call: JsonDict) -> ToolResult:
+def _permission_description(spec: ToolSpec, args: JsonDict) -> str:
+    """把一次工具调用描述成人话，供「询问」时展示。"""
+    if spec.name == "run_command":
+        return f"执行命令：{args.get('command', '')}"
+    return f"{spec.name}：{args.get('path', '')}"
+
+
+def execute_tool_call(
+    call: JsonDict, permissions: Optional[PermissionManager] = None
+) -> ToolResult:
     """执行一个 tool_call，永远返回 ToolResult，绝不抛异常。
 
     模型幻觉工具名、漏参数、参数类型错、执行器抛错，全部转成文本 observation，
     让它下一轮有机会自己纠正。
+
+    permissions 非 None 时，write / command 工具在执行前先过权限裁决；
+    permissions 为 None（单测、无头脚本）时，非只读工具一律拒绝 ——
+    宁可少做，也不能在没有授权能力的环境里静默写盘或执行命令。
     """
     function = call.get("function") or {}
     name = function.get("name") or call.get("name") or ""
@@ -127,6 +144,17 @@ def execute_tool_call(call: JsonDict) -> ToolResult:
     error = validate(spec, args)
     if error:
         return ToolResult(f"Error: {error}", False, error)
+
+    if spec.permission != READ:
+        if permissions is None:
+            reason = f"工具 {spec.name} 需要授权，但当前环境没有权限管理器"
+            return ToolResult(f"Error: {reason}", False, reason)
+        decision = permissions.resolve(
+            spec.permission, args, _permission_description(spec, args)
+        )
+        if not decision.allowed:
+            reason = f"操作被拒绝：{decision.reason}"
+            return ToolResult(f"Error: {reason}", False, reason)
 
     try:
         output = spec.executor(args)

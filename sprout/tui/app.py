@@ -30,6 +30,7 @@ from rich.console import Console
 from ..agent import DEFAULT_MAX_STEPS, Hooks, TurnInterrupted, run_turn
 from ..ai import AIService, AIServiceError, ChatRequest
 from ..commands import KEY_HINTS, ChatCompleter, help_lines
+from ..permissions import PermissionManager
 from ..config import (
     DEFAULT_CONFIG,
     HISTORY_PATH,
@@ -143,6 +144,18 @@ class TurnHooks(Hooks):
             raise TurnInterrupted("已中断当前步骤")
 
 
+class _Answer:
+    """权限询问的跨线程应答：工作线程等待，主线程在输入框里填答案后放行。"""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.answer = False
+
+    def resolve(self, answer: bool) -> None:
+        self.answer = answer
+        self.event.set()
+
+
 class TuiApp:
     def __init__(
         self,
@@ -164,6 +177,10 @@ class TuiApp:
         )
 
         self.service = AIService()
+        self.permissions = PermissionManager(
+            self.config.get("permissions"),
+            ask=self._ask_permission,
+        )
         self.messages, self.transcript, replayed = open_session(self.system_prompt, session_path)
         self.view = View(width=80, rich=self.rich_on)
         self.completer = ChatCompleter(limit=PICKER_LIMIT)
@@ -174,6 +191,7 @@ class TuiApp:
         self._busy = False
         self._cancel: Optional[threading.Event] = None
         self._pick: Optional[List[SessionInfo]] = None
+        self._permission_question: Optional[tuple[str, _Answer]] = None
         self._activity = ""
         self._started_at = 0.0
         self._frame = 0
@@ -372,7 +390,12 @@ class TuiApp:
 
     def _status_line(self):
         width = self._columns()
-        if self._pick is not None:
+        if self._permission_question is not None:
+            left = (
+                "class:ui.status.wait",
+                f" ⚠ 需要授权：{self._permission_question[0]}  允许？[y/N]",
+            )
+        elif self._pick is not None:
             left = ("class:ui.status.wait", " 选择会话：输入编号后回车（回车取消）")
         elif self._busy:
             frame = SPINNER[self._frame % len(SPINNER)]
@@ -467,10 +490,24 @@ class TuiApp:
     def set_activity(self, text: str) -> None:
         self._activity = text
 
+    def _ask_permission(self, description: str) -> bool:
+        """权限询问：在工作线程里被调用，阻塞等待主线程在输入框里回答 y/N。"""
+        holder = _Answer()
+        self._permission_question = (description, holder)
+        self.set_activity("等待授权")
+        self.invalidate()
+        holder.event.wait()
+        return holder.answer
+
     # -- 输入 -----------------------------------------------------------
 
     def _accept(self, buffer) -> bool:
         text = buffer.text.strip()
+        if self._permission_question is not None:
+            _description, holder = self._permission_question
+            self._permission_question = None
+            holder.resolve(text.lower() in ("y", "yes"))
+            return False
         if self._pick is not None:
             self._resolve_pick(text)
             return False
@@ -508,8 +545,13 @@ class TuiApp:
     def request_cancel(self) -> None:
         if self._cancel is not None:
             self._cancel.set()
-            self._activity = "中断中"
-            self.invalidate()
+        # 正卡在权限询问上时，Ctrl+C 等价于拒绝：让工作线程继续往下走而不是挂死
+        if self._permission_question is not None:
+            _description, holder = self._permission_question
+            self._permission_question = None
+            holder.resolve(False)
+        self._activity = "中断中"
+        self.invalidate()
 
     def _beat(self) -> None:
         if not self._busy or self.app is None:
@@ -528,6 +570,7 @@ class TuiApp:
             service=self.service,
             hooks=self.hooks,
             max_steps=self.max_steps,
+            permissions=self.permissions,
         )
         try:
             result = await asyncio.to_thread(call)
@@ -554,6 +597,7 @@ class TuiApp:
             self._busy = False
             self._cancel = None
             self.hooks.cancel = None
+            self._permission_question = None
             self._activity = ""
             self.completer.refresh()
             if self.app is not None:

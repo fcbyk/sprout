@@ -13,6 +13,7 @@ from rich.markup import escape
 
 from .agent import DEFAULT_MAX_STEPS, Hooks, TurnInterrupted, run_turn
 from .ai import AIService, AIServiceError, ChatRequest
+from .permissions import PermissionManager
 # COMMANDS 也一起导入：测试和旧调用点仍然从 cli 取它
 from .commands import COMMANDS, ChatCompleter, help_text
 from .config import (
@@ -45,6 +46,16 @@ RECAP_LIMIT = 4  # 恢复会话时回显几行上文
 # 兼容旧名字：补全器和帮助文案已经搬到 commands.py，这里保留别名少改调用点
 _ChatCompleter = ChatCompleter
 _help_text = help_text
+
+
+def _ask_permission(console: Console, description: str) -> bool:
+    """行模式的权限询问：写工具 / 命令工具执行前让用户按 y/N 放行。"""
+    console.print(f"[yellow]⚠ 需要授权：{escape(description)}[/yellow]")
+    try:
+        answer = prompt([("class:prompt", "  允许？[y/N] ")]).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
 
 
 class _ChatHooks(Hooks):
@@ -188,6 +199,10 @@ def _plain_chat_loop(session_path: Optional[Path] = None):
     config = {**DEFAULT_CONFIG, **config}
 
     service = AIService()
+    permissions = PermissionManager(
+        config.get("permissions"),
+        ask=lambda desc: _ask_permission(console, desc),
+    )
     rich_on = bool(config.get("rich"))
     stream_on = bool(config.get("stream"))
 
@@ -282,6 +297,7 @@ def _plain_chat_loop(session_path: Optional[Path] = None):
                 service=service,
                 hooks=hooks,
                 max_steps=max_steps,
+                permissions=permissions,
             )
         except TurnInterrupted:
             # 先清场再提示：spinner 不停掉，下一个 prompt 会和它抢终端

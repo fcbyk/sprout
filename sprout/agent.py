@@ -87,6 +87,7 @@ def run_turn(
     service: Optional[AIService] = None,
     hooks: Optional[Hooks] = None,
     max_steps: int = DEFAULT_MAX_STEPS,
+    permissions=None,
 ) -> TurnResult:
     """跑完一整轮：模型请求 → 执行动作 → 回填 observation，直到不再请求动作。
 
@@ -117,7 +118,7 @@ def run_turn(
                     return TurnResult(text, "answer" if text else "empty", step)
 
                 for call in calls:
-                    result = execute_tool_call(call)
+                    result = execute_tool_call(call, permissions)
                     observation = tool_message(call["id"], result.observation)
                     messages.append(observation)
                     hooks.on_message(observation)
