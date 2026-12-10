@@ -4,19 +4,26 @@ import re
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.status import Status
 from rich.syntax import Syntax
 from rich.theme import Theme
 
+from .agent import Hooks
+from .tools import ToolResult
+
+STEP_SEPARATOR = "[dim]· · ·[/dim]"
+
 
 class MarkdownRenderer:
+    """按块累积 Markdown 再渲染。一个 step 结束后必须调用 finish_step。"""
+
     def __init__(self):
         self.buffer = ""
         self.state = "NORMAL"
         self.status: Status | None = None
         self.block_lines: list[str] = []
-        self.full_reply = ""
         custom_theme = Theme({
             "markdown.h1": "bold magenta",
             "markdown.h2": "bold magenta",
@@ -27,6 +34,11 @@ class MarkdownRenderer:
         if self.status:
             self.status.stop()
             self.status = None
+
+    def start_status(self, text: str = "[bold blue]正在思考...[/bold blue]"):
+        self._stop_status()
+        self.status = Status(text, spinner="dots")
+        self.status.start()
 
     def _render_header(self, line: str) -> bool:
         stripped_line = line.strip()
@@ -91,102 +103,130 @@ class MarkdownRenderer:
         self.block_lines = []
         self.state = "NORMAL"
 
-    def render(self, chunks) -> str:
-        first_chunk = True
-        for chunk in chunks:
-            if first_chunk:
-                self.status = Status("[bold blue]正在生成响应...[/bold blue]", spinner="dots")
-                self.status.start()
-                first_chunk = False
-            delta = chunk["choices"][0]["delta"].get("content", "")
-            if not delta:
-                continue
-            self.full_reply += delta
-            self.buffer += delta
+    def feed(self, delta: str) -> None:
+        self.buffer += delta
 
-            while "```" in self.buffer:
-                if self.state != "CODE":
-                    parts = self.buffer.split("```", 1)
-                    if parts[0].strip() or self.block_lines:
-                        if parts[0].strip():
-                            self.block_lines.extend(parts[0].split("\n"))
-                        self._flush_block()
-                    self.state = "CODE"
-                    self.buffer = parts[1]
-                    self.status = Status("[bold blue]正在生成代码...[/bold blue]", spinner="dots")
-                    self.status.start()
-                else:
-                    parts = self.buffer.split("```", 1)
-                    self.block_lines.append(parts[0])
+        while "```" in self.buffer:
+            if self.state != "CODE":
+                parts = self.buffer.split("```", 1)
+                if parts[0].strip() or self.block_lines:
+                    if parts[0].strip():
+                        self.block_lines.extend(parts[0].split("\n"))
                     self._flush_block()
-                    self.state = "NORMAL"
-                    self.buffer = parts[1]
+                self.state = "CODE"
+                self.buffer = parts[1]
+                self.start_status("[bold blue]正在生成代码...[/bold blue]")
+            else:
+                parts = self.buffer.split("```", 1)
+                self.block_lines.append(parts[0])
+                self._flush_block()
+                self.state = "NORMAL"
+                self.buffer = parts[1]
 
-            if "\n" in self.buffer:
-                lines = self.buffer.split("\n")
-                finished_lines = lines[:-1]
-                self.buffer = lines[-1]
-                for line in finished_lines:
-                    stripped = line.strip()
-                    if not stripped and self.state == "NORMAL":
-                        if self.block_lines:
-                            self._flush_block()
-                        continue
-                    is_header = stripped.startswith("#")
-                    is_list = (
-                        stripped.startswith(("-", "*", "+"))
-                        or (
-                            stripped
-                            and stripped[0].isdigit()
-                            and (". " in stripped[:4] or " " in stripped[:4])
-                        )
-                        or stripped.startswith(("[ ]", "[x]", "[X]"))
-                    )
-                    is_table = "|" in stripped
-                    if self.state == "CODE":
-                        new_state = "CODE"
-                    elif is_header:
-                        new_state = "NORMAL"
-                    elif is_table:
-                        new_state = "TABLE"
-                    elif is_list:
-                        new_state = "LIST"
-                    else:
-                        new_state = "NORMAL"
-                    if new_state != self.state:
-                        if self.state != "NORMAL":
-                            self._flush_block()
-                        self.state = new_state
-                        if self.state == "TABLE":
-                            self.status = Status("[bold blue]正在生成表格...[/bold blue]", spinner="dots")
-                            self.status.start()
-                        elif self.state == "LIST":
-                            self.status = Status("[bold blue]正在生成列表...[/bold blue]", spinner="dots")
-                            self.status.start()
-                    self.block_lines.append(line)
+        if "\n" not in self.buffer:
+            return
+
+        lines = self.buffer.split("\n")
+        finished_lines = lines[:-1]
+        self.buffer = lines[-1]
+        for line in finished_lines:
+            stripped = line.strip()
+            if not stripped and self.state == "NORMAL":
+                if self.block_lines:
+                    self._flush_block()
+                continue
+            is_header = stripped.startswith("#")
+            is_list = (
+                stripped.startswith(("-", "*", "+"))
+                or (
+                    stripped
+                    and stripped[0].isdigit()
+                    and (". " in stripped[:4] or " " in stripped[:4])
+                )
+                or stripped.startswith(("[ ]", "[x]", "[X]"))
+            )
+            is_table = "|" in stripped
+            if self.state == "CODE":
+                new_state = "CODE"
+            elif is_header:
+                new_state = "NORMAL"
+            elif is_table:
+                new_state = "TABLE"
+            elif is_list:
+                new_state = "LIST"
+            else:
+                new_state = "NORMAL"
+            if new_state != self.state:
+                if self.state != "NORMAL":
+                    self._flush_block()
+                self.state = new_state
+                if self.state == "TABLE":
+                    self.start_status("[bold blue]正在生成表格...[/bold blue]")
+                elif self.state == "LIST":
+                    self.start_status("[bold blue]正在生成列表...[/bold blue]")
+            self.block_lines.append(line)
+
+    def finish_step(self) -> None:
+        self._stop_status()
         if self.buffer:
             self.block_lines.append(self.buffer)
+            self.buffer = ""
         self._flush_block()
-        return self.full_reply
+        self._stop_status()
 
 
-def print_streaming_chunks(chunks) -> str:
-    return MarkdownRenderer().render(chunks)
+def _short(text: str, limit: int = 80) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def render_non_streaming_reply(text: str) -> None:
-    console = Console()
-    console.print(Panel(Markdown(text), border_style="bright_blue"))
+class RichTurnRenderer(Hooks):
+    def __init__(self):
+        self.md = MarkdownRenderer()
+        self.console = self.md.console
+
+    def on_step_start(self, step: int) -> None:
+        if step > 1:
+            self.console.print(STEP_SEPARATOR)
+        self.md.start_status()
+
+    def on_text(self, delta: str) -> None:
+        self.md.feed(delta)
+
+    def on_step_end(self, step: int) -> None:
+        self.md.finish_step()
+
+    def on_tool_call(self, name: str, arguments: str, result: ToolResult) -> None:
+        mark = "[green]▸[/green]" if result.ok else "[red]▸[/red]"
+        self.console.print(
+            f"{mark} [bold]{escape(name)}[/bold]"
+            f"[dim]({escape(_short(arguments))})[/dim] "
+            f"[dim]→[/dim] {escape(result.summary)}"
+        )
 
 
-def print_plain_chunks(chunks) -> str:
-    console = Console()
-    reply = ""
-    console.print("[bold blue]AI:[/bold blue] ", end="")
-    for chunk in chunks:
-        delta = chunk["choices"][0]["delta"].get("content", "")
-        if delta:
-            print(delta, end="", flush=True)
-            reply += delta
-    print()
-    return reply
+class PlainTurnRenderer(Hooks):
+    def __init__(self):
+        self._open = False
+
+    def _close(self) -> None:
+        if self._open:
+            print()
+            self._open = False
+
+    def on_step_start(self, step: int) -> None:
+        self._close()
+
+    def on_text(self, delta: str) -> None:
+        if not self._open:
+            print("AI: ", end="", flush=True)
+            self._open = True
+        print(delta, end="", flush=True)
+
+    def on_step_end(self, step: int) -> None:
+        self._close()
+
+    def on_tool_call(self, name: str, arguments: str, result: ToolResult) -> None:
+        self._close()
+        status = "ok " if result.ok else "err"
+        print(f"  [{status}] {name}({_short(arguments)}) -> {result.summary}", flush=True)

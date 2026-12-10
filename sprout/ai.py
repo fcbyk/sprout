@@ -16,8 +16,10 @@ class ChatRequest:
     api_key: str
     api_url: str
     stream: bool = False
-    timeout: int = 30
+    timeout: int = 120
     extra_body: Dict[str, Any] | None = None
+    tools: List[JsonDict] | None = None
+    tool_choice: str | None = None
 
 
 class AIServiceError(RuntimeError):
@@ -57,6 +59,10 @@ class AIService:
             }
             if req.extra_body:
                 params["extra_body"] = req.extra_body
+            if req.tools:
+                params["tools"] = req.tools
+            if req.tool_choice:
+                params["tool_choice"] = req.tool_choice
 
             if req.stream:
                 return self._stream_chunks(client, params)
@@ -82,15 +88,17 @@ class AIService:
             raise AIServiceError.backend_error(f"响应解析失败: {e}")
 
     def _stream_chunks(self, client: OpenAI, params: dict) -> Generator[JsonDict, None, None]:
+        # 生成器是惰性求值的，异常在消费时才抛出，此刻已经离开 chat() 的 try 块。
+        # 所以这里要就地分类，否则上层只能拿到一个裸的 openai 异常。
         try:
             stream = client.chat.completions.create(**params)
             for chunk in stream:
                 yield chunk.model_dump()
-        except (AuthenticationError, APIConnectionError, Timeout, APIError):
-            raise
+        except AuthenticationError:
+            raise AIServiceError.api_key_error()
+        except (APIConnectionError, Timeout):
+            raise AIServiceError.network_error()
+        except APIError as e:
+            raise AIServiceError.backend_error(str(e))
         except Exception as e:
             raise AIServiceError.backend_error(f"流式读取失败: {e}")
-
-
-def extract_assistant_reply(response: JsonDict) -> str:
-    return response["choices"][0]["message"]["content"]

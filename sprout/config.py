@@ -8,10 +8,23 @@ from prompt_toolkit.styles import Style as PtStyle
 from rich.console import Console
 
 
-CONFIG_PATH = Path.home() / ".byk" / "sprout"
+HOME_DIR = Path.home() / ".byk" / "sprout"
+CONFIG_PATH = HOME_DIR / "config.json"
+SESSIONS_DIR = HOME_DIR / "sessions"
+
+
+def ensure_home() -> None:
+    """建立家目录，并把早期版本直接写在 ~/.byk/sprout 的配置文件搬进来。"""
+    if HOME_DIR.is_file():
+        legacy = HOME_DIR.read_bytes()
+        HOME_DIR.unlink()
+        HOME_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_bytes(legacy)
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_config() -> dict:
+    ensure_home()
     if not CONFIG_PATH.exists():
         return {}
     try:
@@ -22,7 +35,7 @@ def load_config() -> dict:
 
 
 def save_config(config: dict) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ensure_home()
     CONFIG_PATH.write_text(
         json.dumps(config, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -36,6 +49,7 @@ DEFAULT_CONFIG = {
     "stream": True,
     "rich": True,
     "extra_body": None,
+    "max_steps": 8,
 }
 
 SYSTEM_PROMPT = (
@@ -47,6 +61,11 @@ SYSTEM_PROMPT_RICH = (
     "You are a helpful assistant. Respond using standard Markdown. "
     "Use code blocks for code, bold for emphasis, and lists where appropriate. "
     "Keep your responses concise and suitable for a terminal environment."
+)
+
+TOOL_HINT = (
+    " 你可以调用工具查看本地文件系统。涉及具体目录或文件的事实时，先调用工具再回答，"
+    "不要猜测路径和文件内容。拿到工具结果后用中文给出简洁结论。"
 )
 
 _pt_style = PtStyle.from_dict({"prompt": "bold #ffff00"})

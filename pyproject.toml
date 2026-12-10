@@ -18,8 +18,14 @@ dependencies = [
     "rich>=13.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.scripts]
 sprout = "sprout.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["sprout*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

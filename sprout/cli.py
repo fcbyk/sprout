@@ -6,19 +6,45 @@ import sys
 
 from prompt_toolkit import prompt
 from rich.console import Console
-from rich.status import Status
 
-from .ai import AIService, AIServiceError, ChatRequest, extract_assistant_reply
+from .agent import DEFAULT_MAX_STEPS, Hooks, TurnInterrupted, run_turn
+from .ai import AIService, AIServiceError, ChatRequest
 from .config import (
     CONFIG_PATH,
     DEFAULT_CONFIG,
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_RICH,
+    TOOL_HINT,
     interactive_setup,
     load_config,
     save_config,
 )
-from .render import print_plain_chunks, print_streaming_chunks, render_non_streaming_reply
+from .render import PlainTurnRenderer, RichTurnRenderer
+from .tools import specs
+from .transcript import Transcript
+
+
+class _ChatHooks(Hooks):
+    """把循环事件分发给渲染层和会话记录。"""
+
+    def __init__(self, renderer: Hooks, transcript: Transcript):
+        self.renderer = renderer
+        self.transcript = transcript
+
+    def on_step_start(self, step: int) -> None:
+        self.renderer.on_step_start(step)
+
+    def on_text(self, delta: str) -> None:
+        self.renderer.on_text(delta)
+
+    def on_step_end(self, step: int) -> None:
+        self.renderer.on_step_end(step)
+
+    def on_tool_call(self, name, arguments, result) -> None:
+        self.renderer.on_tool_call(name, arguments, result)
+
+    def on_message(self, message) -> None:
+        self.transcript.message(message)
 
 
 def _chat_loop():
@@ -27,26 +53,44 @@ def _chat_loop():
     if not config:
         config = DEFAULT_CONFIG.copy()
         save_config(config)
+    config = {**DEFAULT_CONFIG, **config}
 
     service = AIService()
-    system_prompt = SYSTEM_PROMPT_RICH if config.get("rich") else SYSTEM_PROMPT
+    rich_on = bool(config.get("rich"))
+    stream_on = bool(config.get("stream"))
+
+    system_prompt = (SYSTEM_PROMPT_RICH if rich_on else SYSTEM_PROMPT) + TOOL_HINT
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
 
-    model = config.get("model", "unknown")
-    rich_on = bool(config.get("rich", True))
-    stream_on = bool(config.get("stream", True))
+    template = ChatRequest(
+        messages=[],
+        model=config["model"],
+        api_key=config["api_key"],
+        api_url=config["api_url"],
+        stream=stream_on,
+        extra_body=config.get("extra_body"),
+    )
+    max_steps = int(config.get("max_steps") or DEFAULT_MAX_STEPS)
 
+    renderer = RichTurnRenderer() if rich_on else PlainTurnRenderer()
+    transcript = Transcript()
+    hooks = _ChatHooks(renderer, transcript)
+
+    tool_names = ", ".join(spec.name for spec in specs()) or "无"
     rich_label = "[green]ON[/green]" if rich_on else "[dim]OFF[/dim]"
     stream_label = "[green]ON[/green]" if stream_on else "[dim]OFF[/dim]"
 
     sep = "─" * 50
     console.print(f"[cyan]{sep}[/cyan]")
     console.print(
-        f"[cyan]Model:[/cyan] [yellow]{model}[/yellow]  "
+        f"[cyan]Model:[/cyan] [yellow]{config['model']}[/yellow]  "
         f"[cyan]Rich:[/cyan] {rich_label}  "
-        f"[cyan]Stream:[/cyan] {stream_label}"
+        f"[cyan]Stream:[/cyan] {stream_label}  "
+        f"[cyan]MaxSteps:[/cyan] [yellow]{max_steps}[/yellow]"
     )
-    console.print("[dim]输入 exit 退出 | Ctrl+C 中断[/dim]")
+    console.print(f"[cyan]Tools:[/cyan] [yellow]{tool_names}[/yellow]")
+    console.print("[dim]输入 exit 退出 | Ctrl+C 中断当前步骤[/dim]")
+    console.print(f"[dim]会话记录: {transcript.path}[/dim]")
     console.print(f"[cyan]{sep}[/cyan]")
 
     while True:
@@ -62,45 +106,33 @@ def _chat_loop():
             continue
 
         messages.append({"role": "user", "content": user_input})
-
-        req = ChatRequest(
-            messages=messages,
-            model=config["model"],
-            api_key=config["api_key"],
-            api_url=config["api_url"],
-            stream=bool(config["stream"]),
-            extra_body=config.get("extra_body"),
-        )
+        hooks.on_message(messages[-1])
 
         try:
-            if config.get("rich"):
-                if req.stream:
-                    resp_or_chunks = service.chat(req)
-                    reply = print_streaming_chunks(resp_or_chunks)
-                else:
-                    with Status("[bold blue]正在思考...[/bold blue]", spinner="dots"):
-                        resp_or_chunks = service.chat(req)
-                    reply = extract_assistant_reply(resp_or_chunks)
-                    render_non_streaming_reply(reply)
-            else:
-                if not req.stream:
-                    console.print("[blue]AI:[/blue] 正在思考...", end="")
-                resp_or_chunks = service.chat(req)
-                if req.stream:
-                    reply = print_plain_chunks(resp_or_chunks)
-                else:
-                    reply = extract_assistant_reply(resp_or_chunks)
-                    print("\r", end="")
-                    console.print(f"[blue]AI:[/blue] {reply}")
-
-            messages.append({"role": "assistant", "content": reply})
-
+            result = run_turn(
+                messages,
+                template,
+                service=service,
+                hooks=hooks,
+                max_steps=max_steps,
+            )
+        except TurnInterrupted:
+            console.print("[yellow]· 已中断当前步骤，已完成的部分保留在会话里[/yellow]")
+            continue
         except AIServiceError as e:
             console.print(f"[red]Error: {e}[/red]")
             messages.pop()
         except Exception as e:
             console.print(f"[red]Unknown error: {e}[/red]")
             messages.pop()
+        else:
+            if result.stop_reason == "max_steps":
+                console.print(
+                    f"[yellow]· 已达最大步数 {max_steps}，本轮停止。"
+                    f"可用 --set 调大 max_steps[/yellow]"
+                )
+            elif result.stop_reason == "empty":
+                console.print("[yellow]· 模型没有返回任何内容[/yellow]")
 
 
 def main():
